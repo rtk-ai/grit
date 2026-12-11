@@ -250,12 +250,20 @@ pub enum ConfigAction {
 
 /// Compute lock expiry locally from the LockEntry data, avoiding extra round-trips
 fn is_entry_expired_local(entry: &LockEntry) -> bool {
-    if let Ok(locked_at) = chrono::DateTime::parse_from_rfc3339(&entry.locked_at) {
-        let elapsed = chrono::Utc::now().signed_duration_since(locked_at);
-        elapsed.num_seconds() as u64 > entry.ttl_seconds
-    } else {
-        true
-    }
+    // SQLite datetime('now') returns UTC without an offset; remote stores use RFC 3339.
+    let locked_at = chrono::DateTime::parse_from_rfc3339(&entry.locked_at)
+        .map(|time| time.to_utc())
+        .or_else(|_| {
+            chrono::NaiveDateTime::parse_from_str(&entry.locked_at, "%Y-%m-%d %H:%M:%S")
+                .map(|time| time.and_utc())
+        });
+    let Ok(locked_at) = locked_at else {
+        return true;
+    };
+    chrono::Utc::now()
+        .signed_duration_since(locked_at)
+        .to_std()
+        .is_ok_and(|elapsed| elapsed.as_secs() > entry.ttl_seconds)
 }
 
 /// Validate agent/session identifiers to prevent path traversal and argument injection
@@ -1613,10 +1621,30 @@ mod tests {
     }
 
     #[test]
+    fn test_is_entry_expired_local_sqlite() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let (fresh, old): (String, String) = conn
+            .query_row(
+                "SELECT datetime('now'), datetime('now', '-1 hour')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(!is_entry_expired_local(&make_entry(&fresh, 600)));
+        assert!(is_entry_expired_local(&make_entry(&old, 60)));
+    }
+
+    #[test]
     fn test_is_entry_expired_local_expired() {
         let one_hour_ago = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
         let entry = make_entry(&one_hour_ago, 60);
         assert!(is_entry_expired_local(&entry));
+    }
+
+    #[test]
+    fn test_is_entry_expired_local_future_timestamp() {
+        let future = (chrono::Utc::now() + chrono::Duration::minutes(1)).to_rfc3339();
+        assert!(!is_entry_expired_local(&make_entry(&future, 600)));
     }
 
     #[test]
